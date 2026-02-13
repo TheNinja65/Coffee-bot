@@ -1,0 +1,312 @@
+// index.js
+import 'dotenv/config';
+import express from 'express';
+import { App, ExpressReceiver } from '@slack/bolt';
+import cron from 'node-cron';
+import fetch from 'node-fetch';
+
+// ---------------------------
+// 0) Basic Express/Bolt setup
+// ---------------------------
+const receiver = new ExpressReceiver({
+  signingSecret: process.env.SLACK_SIGNING_SECRET,
+});
+
+const app = new App({
+  token: process.env.SLACK_BOT_TOKEN,
+  receiver,
+});
+
+const web = app.client;
+const PORT = process.env.PORT || 3000;
+
+// Health endpoint (helpful for hosting)
+receiver.router.get('/health', (_, res) => res.status(200).send('ok'));
+
+// Slack Interactivity endpoint is auto-wired by Bolt to POST /slack/events
+// BUT we want a dedicated route for interactive payloads as per manifest:
+const parseUrlEncoded = express.urlencoded({ extended: true });
+receiver.router.post('/slack/interactive', parseUrlEncoded, async (req, res) => {
+  // Acknowledge immediately
+  res.status(200).end();
+
+  try {
+    const payload = JSON.parse(req.body.payload);
+
+    // Handle time selection buttons (only if using m365 mode)
+    if (payload.type === 'block_actions' && payload.actions?.[0]?.action_id === 'choose_time') {
+      const value = JSON.parse(payload.actions[0].value);
+      const { emails, start, end } = value;
+
+      if (process.env.CALENDAR_PROVIDER !== 'm365') {
+        await web.chat.postMessage({
+          channel: payload.container.channel_id,
+          text: `Thanks! Your selection was received, but calendar booking is disabled. Please book manually.`,
+        });
+        return;
+      }
+
+      try {
+        await createEventGraph(emails, '☕ Coffee chat', start, end);
+        await web.chat.postMessage({
+          channel: payload.container.channel_id,
+          text: `Booked: ${new Date(start).toLocaleString()} – ${new Date(end).toLocaleTimeString()}. Check your Outlook calendar.`,
+        });
+      } catch (e) {
+        await web.chat.postMessage({
+          channel: payload.container.channel_id,
+          text: `Sorry, booking failed. Please choose a different time or book manually.`,
+        });
+      }
+    }
+  } catch (e) {
+    console.error('Interactive error:', e.message);
+  }
+});
+
+// ---------------------------
+// 1) Utilities
+// ---------------------------
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// Fisher-Yates shuffle then slice
+function sampleFive(arr) {
+  const a = [...arr];
+  for (let i = a.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [a[i], a[j]] = [a[j], a[i]];
+  }
+  return a.slice(0, 5);
+}
+
+async function openDM(userId) {
+  const { channel } = await web.conversations.open({ users: userId });
+  return channel.id;
+}
+
+async function dm(userId, blocks, fallbackText = 'Coffee pairing') {
+  const channel = await openDM(userId);
+  return web.chat.postMessage({ channel, text: fallbackText, blocks });
+}
+
+async function getUserEmail(userId) {
+  const { user } = await web.users.info({ user: userId });
+  return user?.profile?.email || null;
+}
+
+// Channel or user group membership fetch
+async function getSourceMembers() {
+  if (process.env.SOURCE_USERGROUP_ID) {
+    // User Group path
+    const ug = await web.usergroups.users.list({ usergroup: process.env.SOURCE_USERGROUP_ID });
+    const ids = ug.users || [];
+    // Filter out bots/system (conservative: Slack user IDs of bots usually start with B)
+    return ids.filter((id) => !id.startsWith('B'));
+  }
+
+  if (!process.env.SOURCE_CHANNEL_ID) {
+    throw new Error('Set either SOURCE_CHANNEL_ID or SOURCE_USERGROUP_ID');
+  }
+
+  // Channel path
+  const channel = process.env.SOURCE_CHANNEL_ID;
+  const members = [];
+  let cursor;
+  do {
+    const resp = await web.conversations.members({ channel, cursor, limit: 1000 });
+    members.push(...(resp.members || []));
+    cursor = resp.response_metadata?.next_cursor;
+  } while (cursor);
+
+  return members.filter((id) => !id.startsWith('B'));
+}
+
+// ---------------------------
+// 2) Microsoft Graph helpers (optional)
+// ---------------------------
+async function getGraphToken() {
+  const tenant = process.env.M365_TENANT_ID;
+  const clientId = process.env.M365_CLIENT_ID;
+  const clientSecret = process.env.M365_CLIENT_SECRET;
+  if (!tenant || !clientId || !clientSecret) {
+    throw new Error('Missing Microsoft Graph credentials');
+  }
+
+  const url = `https://login.microsoftonline.com/${tenant}/oauth2/v2.0/token`;
+  const body = new URLSearchParams({
+    client_id: clientId,
+    client_secret: clientSecret,
+    scope: 'https://graph.microsoft.com/.default',
+    grant_type: 'client_credentials',
+  });
+
+  const resp = await fetch(url, { method: 'POST', body });
+  if (!resp.ok) throw new Error(`Graph token error ${resp.status}`);
+  const json = await resp.json();
+  return json.access_token;
+}
+
+async function findMeetingTimesGraph(emails, durationMinutes = 30) {
+  const organizer = process.env.M365_ORGANIZER_USER_ID;
+  if (!organizer) throw new Error('Missing M365_ORGANIZER_USER_ID');
+  const token = await getGraphToken();
+
+  const tz = process.env.RUN_CRON_TZ || 'UTC';
+  const start = new Date();
+  const end = new Date(Date.now() + 14 * 24 * 60 * 60 * 1000); // next 14 days
+
+  const body = {
+    attendees: emails.map((e) => ({ emailAddress: { address: e }, type: 'required' })),
+    meetingDuration: `PT${durationMinutes}M`,
+    maxCandidates: 3,
+    isOrganizerOptional: true,
+    timeConstraint: {
+      timeslots: [
+        { start: { dateTime: start.toISOString(), timeZone: tz }, end: { dateTime: end.toISOString(), timeZone: tz } },
+      ],
+    },
+  };
+
+  const url = `https://graph.microsoft.com/v1.0/users/${encodeURIComponent(organizer)}/findMeetingTimes`;
+  const resp = await fetch(url, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+
+  if (!resp.ok) throw new Error(`findMeetingTimes failed ${resp.status} ${await resp.text()}`);
+  const json = await resp.json();
+  const suggestions = (json.meetingTimeSuggestions || []).slice(0, 3).map((s) => s.meetingTimeSlot);
+  return suggestions; // [{ start: {dateTime,tz}, end:{...} }, ...]
+}
+
+async function createEventGraph(emails, subject, startISO, endISO) {
+  const organizer = process.env.M365_ORGANIZER_USER_ID;
+  const token = await getGraphToken();
+  const tz = process.env.RUN_CRON_TZ || 'UTC';
+
+  const url = `https://graph.microsoft.com/v1.0/users/${encodeURIComponent(organizer)}/events`;
+  const body = {
+    subject,
+    start: { dateTime: startISO, timeZone: tz },
+    end: { dateTime: endISO, timeZone: tz },
+    attendees: emails.map((e) => ({ emailAddress: { address: e }, type: 'required' })),
+    isOnlineMeeting: true,
+    onlineMeetingProvider: 'teamsForBusiness',
+    body: { contentType: 'HTML', content: 'Enjoy your coffee chat! ☕' },
+  };
+
+  const resp = await fetch(url, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  if (!resp.ok) throw new Error(`createEvent failed ${resp.status} ${await resp.text()}`);
+  return resp.json();
+}
+
+// ---------------------------
+// 3) Friday Job: select 5, pair, DM
+// ---------------------------
+function slotsToBlocks(slots, emails) {
+  // Build Slack buttons to choose from suggested times
+  const actions = slots.map((slot) => {
+    const start = slot.start.dateTime;
+    const end = slot.end.dateTime;
+    return {
+      type: 'button',
+      text: { type: 'plain_text', text: new Date(start).toLocaleString() },
+      value: JSON.stringify({ emails, start, end }),
+      action_id: 'choose_time',
+    };
+  });
+
+  return [
+    { type: 'section', text: { type: 'mrkdwn', text: `Here are some suggested times:` } },
+    { type: 'actions', elements: actions }
+  ];
+}
+
+async function runWeeklyJob() {
+  console.log('[WeeklyJob] starting...');
+  const members = await getSourceMembers();
+
+  if (members.length < 5) {
+    console.log(`[WeeklyJob] Not enough members (${members.length}). Need at least 5.`);
+    return;
+  }
+
+  // Pure random selection, no avoiding repeats
+  const [A, B, C, D, E] = sampleFive(members);
+  const groups = [
+    [A, B],     // pair 1
+    [C, D],     // pair 2
+    [A, B, E],  // trio (E joins first pair)
+  ];
+
+  const usingCalendar = (process.env.CALENDAR_PROVIDER || 'none').toLowerCase() !== 'none';
+
+  for (const group of groups) {
+    // Resolve emails for calendar (if needed)
+    const emails = [];
+    for (const uid of group) {
+      const email = await getUserEmail(uid);
+      if (email) emails.push(email);
+    }
+
+    let blocks;
+    if (usingCalendar && process.env.CALENDAR_PROVIDER === 'm365' && emails.length >= 2) {
+      try {
+        const slots = await findMeetingTimesGraph(emails, 30);
+        const intro = {
+          type: 'section',
+          text: { type: 'mrkdwn', text: `You've been matched for a coffee ☕ with:\n• ${emails.join('\n• ')}` },
+        };
+        blocks = [intro, ...slotsToBlocks(slots, emails)];
+      } catch (e) {
+        console.warn('findMeetingTimes failed, falling back to manual:', e.message);
+      }
+    }
+
+    // Fallback or no calendar: manual coordination
+    if (!blocks) {
+      const intro = {
+        type: 'section',
+        text: {
+          type: 'mrkdwn',
+          text:
+            `You've been matched for a coffee ☕!\n` +
+            `Please find a time that works for everyone and book it.\n` +
+            `Group:\n• ${emails.length ? emails.join('\n• ') : group.join(', ')}`
+        },
+      };
+      blocks = [intro];
+    }
+
+    // DM each user individually (same message so the main channel stays quiet)
+    for (const uid of group) {
+      await dm(uid, blocks, 'Coffee pairing');
+      await sleep(250); // gentle rate limit
+    }
+  }
+
+  console.log('[WeeklyJob] done.');
+}
+
+// ---------------------------
+// 4) Scheduler
+// ---------------------------
+const CRON = process.env.RUN_CRON_SPEC || '0 9 * * FRI';
+const TZ = process.env.RUN_CRON_TZ || 'UTC';
+
+cron.schedule(CRON, () => {
+  runWeeklyJob().catch((e) => console.error('Weekly job failed:', e));
+}, { timezone: TZ });
+
+// ---------------------------
+// 5) Start the app
+// ---------------------------
+(async () => {
+  await app.start(PORT);
+  console.log(`Coffee Pairings bot running on port ${PORT}, cron=${CRON} tz=${TZ}`);
+})();
